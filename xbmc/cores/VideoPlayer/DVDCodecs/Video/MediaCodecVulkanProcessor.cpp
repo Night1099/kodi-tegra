@@ -26,6 +26,7 @@
 #include "MediaCodecExtraHighDeblockFusedSpv.h"
 #include "MediaCodecLiveSR2xFastSpv.h"
 #include "MediaCodecLiveSR2xSpv.h"
+#include "MediaCodecAnimeSR2xSpv.h"
 #include "MediaCodecContentClassifySpv.h"
 #include "MediaCodec4kCleanSpv.h"
 #if !defined(KODITEGRA_JINC_AR_PROBE) && __has_include("cores/VideoSettings.h")
@@ -169,6 +170,19 @@ struct ThinPushConstants
 };
 static_assert(sizeof(ThinPushConstants) == 16);
 
+struct AnimeSrPushConstants
+{
+  int32_t lrWidth;
+  int32_t lrHeight;
+  float yOffset;
+  float yScale;
+  float kr;
+  float kb;
+  float ditherScale;
+  float pad;
+};
+static_assert(sizeof(AnimeSrPushConstants) == 32);
+
 } // namespace
 
 struct CMediaCodecVulkanProcessor::Impl
@@ -209,6 +223,7 @@ struct CMediaCodecVulkanProcessor::Impl
     VkDescriptorSet highUpRefPass1Set{VK_NULL_HANDLE};
     VkDescriptorSet cnnSet{VK_NULL_HANDLE};
     VkDescriptorSet liveSrSet{VK_NULL_HANDLE};
+    VkDescriptorSet animeSrSet{VK_NULL_HANDLE};
     VkDescriptorSet classifySet{VK_NULL_HANDLE};
     VkBuffer classifyBuf{VK_NULL_HANDLE};
     VkDeviceMemory classifyMem{VK_NULL_HANDLE};
@@ -218,6 +233,7 @@ struct CMediaCodecVulkanProcessor::Impl
     bool highWritten{false};
     bool extraHighWritten{false};
     bool liveSrWritten{false};
+    bool animeSrWritten{false};
     bool classifyWritten{false};
     bool lastRunDeband{false};
     bool lastRunNative{false};
@@ -229,6 +245,7 @@ struct CMediaCodecVulkanProcessor::Impl
     uint64_t configEpoch{0};
     bool lastRunLive{false};
     bool lastRunLiveSr{false};
+    bool lastRunAnimeSr{false};
     VkImageView lastY{VK_NULL_HANDLE};
     VkImageView lastUv{VK_NULL_HANDLE};
     VkImageView lastOut{VK_NULL_HANDLE};
@@ -253,6 +270,9 @@ struct CMediaCodecVulkanProcessor::Impl
   bool extraHighUpRefFailed{};
   bool liveSrReady{};
   bool liveSrFailed{};
+  bool useAnimeSr{};
+  bool animeSrReady{};
+  bool animeSrFailed{};
   bool classifyReady{};
   bool classifyFailed{};
   bool highProfileOverride{};
@@ -344,6 +364,9 @@ struct CMediaCodecVulkanProcessor::Impl
   VkPipeline liveSrFastPipeline{VK_NULL_HANDLE};
   VkShaderModule liveSrShader{VK_NULL_HANDLE};
   VkPipeline liveSrPipeline{VK_NULL_HANDLE};
+  VkPipelineLayout animeSrPipelineLayout{VK_NULL_HANDLE};
+  VkShaderModule animeSrShader{VK_NULL_HANDLE};
+  VkPipeline animeSrPipeline{VK_NULL_HANDLE};
   VkDescriptorSetLayout classifySetLayout{VK_NULL_HANDLE};
   VkPipelineLayout classifyPipelineLayout{VK_NULL_HANDLE};
   VkShaderModule classifyShader{VK_NULL_HANDLE};
@@ -998,6 +1021,12 @@ struct CMediaCodecVulkanProcessor::Impl
       vkDestroyShaderModule(device, liveSrShader, nullptr);
     if (device != VK_NULL_HANDLE && liveSrPipelineLayout != VK_NULL_HANDLE)
       vkDestroyPipelineLayout(device, liveSrPipelineLayout, nullptr);
+    if (device != VK_NULL_HANDLE && animeSrPipeline != VK_NULL_HANDLE)
+      vkDestroyPipeline(device, animeSrPipeline, nullptr);
+    if (device != VK_NULL_HANDLE && animeSrShader != VK_NULL_HANDLE)
+      vkDestroyShaderModule(device, animeSrShader, nullptr);
+    if (device != VK_NULL_HANDLE && animeSrPipelineLayout != VK_NULL_HANDLE)
+      vkDestroyPipelineLayout(device, animeSrPipelineLayout, nullptr);
     if (device != VK_NULL_HANDLE && classifyPipeline != VK_NULL_HANDLE)
       vkDestroyPipeline(device, classifyPipeline, nullptr);
     if (device != VK_NULL_HANDLE && classifyShader != VK_NULL_HANDLE)
@@ -1624,6 +1653,48 @@ struct CMediaCodecVulkanProcessor::Impl
     return true;
   }
 
+  bool EnsureAnimeSrResources(std::string& error)
+  {
+    if (animeSrReady)
+      return true;
+    if (!highProfileReady)
+      return false;
+
+    VkPushConstantRange pushRange{};
+    pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pushRange.offset = 0;
+    pushRange.size = sizeof(AnimeSrPushConstants);
+    VkPipelineLayoutCreateInfo layoutInfo{};
+    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &descriptorLayout;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
+    if (!CheckVk(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &animeSrPipelineLayout),
+                 "vkCreatePipelineLayout(anime_sr)", error) ||
+        !CreateComputePipeline(kMediaCodecAnimeSR2xSpirv, sizeof(kMediaCodecAnimeSR2xSpirv),
+                               animeSrPipelineLayout, animeSrShader, animeSrPipeline,
+                               "anime_sr2x_1x4x4x4x4", error))
+      return false;
+
+    VkDescriptorSetAllocateInfo setInfo{};
+    setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    setInfo.descriptorPool = descriptorPool;
+    setInfo.descriptorSetCount = 1;
+    setInfo.pSetLayouts = &descriptorLayout;
+    for (auto& slot : frames)
+    {
+      if (!CheckVk(vkAllocateDescriptorSets(device, &setInfo, &slot.animeSrSet),
+                   "vkAllocateDescriptorSets(anime_sr)", error))
+        return false;
+    }
+
+    animeSrReady = true;
+    __android_log_print(ANDROID_LOG_INFO, "KodiVulkanVideo",
+                        "Anime 2x SR CNN resources initialized (1x4x4x4x4)");
+    return true;
+  }
+
   bool EnsureClassifyResources(std::string& error)
   {
     if (classifyReady)
@@ -2001,13 +2072,13 @@ struct CMediaCodecVulkanProcessor::Impl
 
     VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         kInFlight * ((useDeband ? 8u : 4u) + (useThinEdges ? 18u : 0u))},
+         kInFlight * ((useDeband ? 8u : 4u) + (useThinEdges ? 20u : 0u))},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-         kInFlight * ((useYuv420 ? 3u : 2u) + (useDeband ? 3u : 0u) + (useThinEdges ? 14u : 0u))},
+         kInFlight * ((useYuv420 ? 3u : 2u) + (useDeband ? 3u : 0u) + (useThinEdges ? 15u : 0u))},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kInFlight}};
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = kInFlight * ((useDeband ? 5u : 2u) + (useThinEdges ? 10u : 0u));
+    poolInfo.maxSets = kInFlight * ((useDeband ? 5u : 2u) + (useThinEdges ? 11u : 0u));
     poolInfo.poolSizeCount = 3;
     poolInfo.pPoolSizes = poolSizes;
     if (!CheckVk(vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool),
@@ -2538,8 +2609,36 @@ struct CMediaCodecVulkanProcessor::Impl
         }
       }
     }
+    // Takes the place of the 2-pass UpRefine, so the Safe1Pass fallback still applies.
+    bool runAnimeSr = useAnimeSr && (scaleFactor == 2) && runExtraHigh &&
+                      (highProfileOverride || adaptiveFallback == FB::None);
+    if (runAnimeSr && !animeSrReady)
+    {
+      if (animeSrFailed)
+      {
+        runAnimeSr = false;
+      }
+      else
+      {
+        if (frames[frameCursor ^ 1u].inFlight &&
+            !DrainSlot(frames[frameCursor ^ 1u], std::chrono::seconds(1)))
+        {
+          poisoned = true;
+          error = "Previous in-flight Vulkan frame exceeded the fence deadline";
+          return CMediaCodecVulkanProcessor::ProcessResult::Failed;
+        }
+        std::string animeError;
+        if (!EnsureAnimeSrResources(animeError))
+        {
+          __android_log_print(ANDROID_LOG_WARN, "KodiVulkanVideo",
+                              "Anime SR init failed (%s); using UpRefine", animeError.c_str());
+          animeSrFailed = true;
+          runAnimeSr = false;
+        }
+      }
+    }
     bool runExtraHigh2Pass =
-        runExtraHigh && (highProfileOverride || adaptiveFallback == FB::None);
+        runExtraHigh && !runAnimeSr && (highProfileOverride || adaptiveFallback == FB::None);
     if (runExtraHigh2Pass && !extraHighUpRefReady)
     {
       if (extraHighUpRefFailed)
@@ -2751,6 +2850,10 @@ struct CMediaCodecVulkanProcessor::Impl
         {sampler, debandY.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler, highUpscaled.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {VK_NULL_HANDLE, output.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkDescriptorImageInfo animeSrInfos[3] = {
+        {sampler, thinY.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {sampler, highUpscaled.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, output.view, VK_IMAGE_LAYOUT_GENERAL}};
     VkDescriptorImageInfo classifyInfos[2] = {
         {sampler, yView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler, uvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
@@ -2781,12 +2884,15 @@ struct CMediaCodecVulkanProcessor::Impl
     VkDescriptorSet highUpRefPass1Set = slot.highUpRefPass1Set;
     VkDescriptorSet cnnSet = slot.cnnSet;
     VkDescriptorSet liveSrSet = slot.liveSrSet;
+    VkDescriptorSet animeSrSet = slot.animeSrSet;
     VkDescriptorSet classifySet = slot.classifySet;
 
     const bool modeChanged = !slot.staticWritten || (runDeband != slot.lastRunDeband) ||
                              (runHigh != slot.lastRunHigh) || (runLive != slot.lastRunLive) ||
                              (runLiveSr != slot.lastRunLiveSr);
-    const bool extraModeChanged = !slot.staticWritten || (runExtraHigh2Pass != slot.lastRunExtraHigh);
+    const bool extraModeChanged = !slot.staticWritten ||
+                                  (runExtraHigh2Pass != slot.lastRunExtraHigh) ||
+                                  (runAnimeSr != slot.lastRunAnimeSr);
     const bool yChanged = !slot.staticWritten || modeChanged || (yView != slot.lastY);
     const bool uvChanged = !slot.staticWritten || modeChanged || (uvView != slot.lastUv);
     const bool outChanged =
@@ -2819,6 +2925,12 @@ struct CMediaCodecVulkanProcessor::Impl
       addWrite(highUpRefPass1Set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &highUpRefPass1In);
       addWrite(highUpRefPass1Set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &highUpRefInfos[0]);
       slot.extraHighWritten = true;
+    }
+    if (runAnimeSr && !slot.animeSrWritten)
+    {
+      addWrite(animeSrSet, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &animeSrInfos[0]);
+      addWrite(animeSrSet, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &animeSrInfos[1]);
+      slot.animeSrWritten = true;
     }
     if (runLiveSr && !slot.liveSrWritten)
     {
@@ -2862,7 +2974,9 @@ struct CMediaCodecVulkanProcessor::Impl
         }
         if (outChanged)
         {
-          if (runExtraHigh2Pass)
+          if (runAnimeSr)
+            addWrite(animeSrSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &animeSrInfos[2]);
+          else if (runExtraHigh2Pass)
             addWrite(highUpRefPass1Set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &highUpRefInfos[1]);
           else
             addWrite(highUpRefSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &highUpRefInfos[1]);
@@ -2911,6 +3025,7 @@ struct CMediaCodecVulkanProcessor::Impl
     slot.lastRunExtraHigh = runExtraHigh2Pass;
     slot.lastRunLive = runLive;
     slot.lastRunLiveSr = runLiveSr;
+    slot.lastRunAnimeSr = runAnimeSr;
     slot.lastY = yView;
     slot.lastUv = uvView;
     slot.lastOut = output.view;
@@ -3321,7 +3436,38 @@ struct CMediaCodecVulkanProcessor::Impl
       }
       else if (runHigh)
       {
-        if (runExtraHigh2Pass)
+        if (runAnimeSr)
+        {
+          VkImageMemoryBarrier srBarrier{};
+          srBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+          srBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          srBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          srBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          srBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+          srBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+          srBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+          srBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          srBarrier.image = highUpscaled.image;
+          vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                               &srBarrier);
+
+          AnimeSrPushConstants apc{};
+          apc.lrWidth = static_cast<int32_t>(width);
+          apc.lrHeight = static_cast<int32_t>(height);
+          apc.yOffset = currentColors.fullRange ? 0.0f : (16.0f / 255.0f);
+          apc.yScale = currentColors.fullRange ? 1.0f : (255.0f / 219.0f);
+          apc.kr = currentColors.bt2020 ? 0.2627f : (currentColors.bt601 ? 0.299f : 0.2126f);
+          apc.kb = currentColors.bt2020 ? 0.0593f : (currentColors.bt601 ? 0.114f : 0.0722f);
+          apc.ditherScale = ditherScale;
+          vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, animeSrPipeline);
+          vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  animeSrPipelineLayout, 0, 1, &animeSrSet, 0, nullptr);
+          vkCmdPushConstants(commandBuffer, animeSrPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                             sizeof(AnimeSrPushConstants), &apc);
+          vkCmdDispatch(commandBuffer, (width + 17) / 18, (height + 17) / 18, 1);
+        }
+        else if (runExtraHigh2Pass)
         {
           VkImageMemoryBarrier upRefBarriers[2]{};
           upRefBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3613,6 +3759,9 @@ bool CMediaCodecVulkanProcessor::Initialize(uint32_t width,
   char pinHigh[PROP_VALUE_MAX]{};
   __system_property_get("debug.koditegra.trace_pin_high", pinHigh);
   m_impl->tracePinHigh = std::strcmp(pinHigh, "1") == 0;
+  char animeSr[PROP_VALUE_MAX]{};
+  __system_property_get("debug.koditegra.anime_sr", animeSr);
+  m_impl->useAnimeSr = std::strcmp(animeSr, "1") == 0;
   bool isLegacyJincAr = false;
 #if defined(KODITEGRA_JINC_AR_PROBE)
   if (std::strcmp(probeMode, "chroma") == 0 && (width != 1920 || height != 1080))
